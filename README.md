@@ -28,19 +28,34 @@ This project implements a distributed Network File System (NFS) in C, supporting
 
 ## File Structure
 
-- `naming.c` — Naming Server implementation.
-- `storage.c` — Storage Server implementation.
-- `client.c` — Client implementation.
+- `src/naming.c` — Naming Server implementation.
+- `src/storage.c` — Storage Server implementation.
+- `src/client.c` — Client implementation.
+- `tests/e2e.py` — end-to-end test (see [Testing](#testing)).
 
 ## Compilation
 
-You need a C compiler (e.g., `gcc`) and POSIX environment (Linux, WSL, etc.).
+You need a C compiler (`gcc` or `clang`), `make` and a POSIX environment (Linux, WSL, etc.).
 
 ```sh
-gcc -o naming naming.c -lpthread
-gcc -o storage storage.c -lpthread
-gcc -o client client.c -lpthread
+make            # bin/naming, bin/storage, bin/client
+make asan       # the same with AddressSanitizer + UndefinedBehaviorSanitizer, in bin-asan/
 ```
+
+The examples below assume `bin/` is your current directory (or use `bin/naming` etc.).
+
+## Testing
+
+```sh
+make test        # or: make test-asan
+```
+
+`tests/e2e.py` starts a Naming Server and three Storage Servers on this machine, each Storage Server in its
+own directory, and drives the real client with scripted input: reads from two servers, a write that is read
+back and checked on disk, file creation and listing, deletion, a missing file, clients disconnecting in the
+middle of a reply, and **failover** (the primary Storage Server is killed and the file is read from a
+replica). CI runs it on every push with gcc, clang, and gcc with sanitizers (any AddressSanitizer or UBSan
+report fails the build).
 
 ## Running the System
 
@@ -123,6 +138,16 @@ Enter data to write: Hello, world!
 
 - The client can stream `.mp3` files using the `STREAM` command.
 - Requires `mpv` to be installed on the client machine.
+
+## Known Limitations
+
+- The protocol has no message framing: messages are plain text over TCP, and replies are told apart by their
+  prefixes. The client splits what it receives into lines, which is enough for this command set.
+- The Naming Server holds its lock while it places replicas for a newly registered Storage Server, and
+  that placement pauses for a few seconds, so lookups wait while the third server joins.
+- At most 64 Storage Servers can register (`MAX_STORAGE_SERVERS`); the table has a fixed size so that
+  pointers into it stay valid.
+- Servers advertise the first address printed by `hostname -I`.
 
 ## Assumptions
 

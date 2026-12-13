@@ -1,0 +1,23 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc
+            target: test
+            cc: gcc
+          - name: clang
+            target: test
+            cc: clang
+          - name: gcc-asan-ubsan
+            target: test-asan
+            cc: gcc
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and run the end-to-end test
+        run: make CC=${{ matrix.cc }} WERROR=1 ${{ matrix.target }}
