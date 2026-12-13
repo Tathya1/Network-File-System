@@ -1,3 +1,5 @@
+#include <signal.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +41,42 @@ int file_lock_count = 0;
 pthread_mutex_t file_map_lock = PTHREAD_MUTEX_INITIALIZER;
 
 pthread_mutex_t latest_ip_mutex = PTHREAD_MUTEX_INITIALIZER;
+// The listener thread bumps these (under latest_ip_mutex) and signals ns_reply_cond, so the main thread
+// waits for the naming server's actual reply instead of sleeping and hoping it has arrived.
+pthread_cond_t ns_reply_cond = PTHREAD_COND_INITIALIZER;
+unsigned long ns_location_replies = 0; // "IP: .. Port: ..", "File not found ...", "Unknown command"
+unsigned long ns_list_ends = 0;        // "EOF" closing a LIST
+unsigned long ns_other_replies = 0;    // any other message (acknowledgements, errors)
+
+static void note_reply(unsigned long *counter)
+{
+    pthread_mutex_lock(&latest_ip_mutex);
+    (*counter)++;
+    pthread_cond_broadcast(&ns_reply_cond);
+    pthread_mutex_unlock(&latest_ip_mutex);
+}
+
+// Waits until *counter moves past `seen` or `seconds` pass. Returns 1 if a reply arrived.
+static int wait_for_reply(unsigned long *counter, unsigned long seen, int seconds)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += seconds;
+    int got = 1;
+    pthread_mutex_lock(&latest_ip_mutex);
+    while (*counter == seen && running)
+    {
+        if (pthread_cond_timedwait(&ns_reply_cond, &latest_ip_mutex, &deadline) != 0)
+        {
+            got = 0;
+            break;
+        }
+    }
+    if (*counter == seen)
+        got = 0;
+    pthread_mutex_unlock(&latest_ip_mutex);
+    return got;
+}
 
 FileLock *get_file_lock(const char *path)
 {
@@ -155,10 +193,52 @@ void stream_from_server(const char *ss_ip, int ss_port, const char *file_path)
     printf("Streaming ended.\n");
 }
 
+
+// Handles one line from the naming server. The protocol has no framing, and several replies can arrive
+// in a single read (the greeting and the first answer, or a whole listing), so input is split into lines.
+static void handle_ns_line(const char *line, int *prompted)
+{
+    while (*line == ' ' || *line == '\r')
+        line++;
+    if (*line == '\0')
+        return;
+    if (strncmp(line, "File: ", 6) == 0 || strncmp(line, "Directory: ", 11) == 0)
+    {
+        printf("%s\n", line);
+        receiving_list = 1;
+        return;
+    }
+    if (strcmp(line, "EOF") == 0)
+    {
+        printf("End of list.\n");
+        receiving_list = 0;
+        note_reply(&ns_list_ends);
+        return;
+    }
+    if (strncmp(line, "IP", 2) == 0 || strncmp(line, "File not found in any storage server", 36) == 0 ||
+        strncmp(line, "Unknown command", 15) == 0)
+    {
+        pthread_mutex_lock(&latest_ip_mutex);
+        strncpy(latest_IP_and_things_recieved_from_the_ns, line, BUFFER_SIZE - 1);
+        latest_IP_and_things_recieved_from_the_ns[BUFFER_SIZE - 1] = '\0';
+        ns_location_replies++;
+        pthread_cond_broadcast(&ns_reply_cond);
+        pthread_mutex_unlock(&latest_ip_mutex);
+        return;
+    }
+    printf("\n%s\n", line);
+    if (strncmp(line, "Connected to Naming Server", 26) != 0) // the greeting is not a reply
+        note_reply(&ns_other_replies);
+    if (*prompted == 0)
+        printf("Enter a command: ");
+    *prompted = 1;
+}
+
 void *listen_to_ns(void *arg)
 {
+    (void)arg;
     char buffer[BUFFER_SIZE] = {0};
-    int flag = 0;
+    int prompted = 0;
     while (running)
     {
         memset(buffer, 0, BUFFER_SIZE);
@@ -166,34 +246,21 @@ void *listen_to_ns(void *arg)
         if (bytes_read > 0)
         {
             buffer[bytes_read] = '\0';
-            if (strstr(buffer, "File: ") != 0 || strstr(buffer, "Directory: ") != 0)
+            char *save = NULL;
+            for (char *line = strtok_r(buffer, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
             {
-                printf("%s", buffer);
-                receiving_list = 1;
-                continue;
+                // "EOF" ends a listing without a newline, so it can be glued to the end of the last entry.
+                size_t len = strlen(line);
+                if (len > 3 && strcmp(line + len - 3, "EOF") == 0 &&
+                    (strncmp(line, "File: ", 6) == 0 || strncmp(line, "Directory: ", 11) == 0))
+                {
+                    line[len - 3] = '\0';
+                    handle_ns_line(line, &prompted);
+                    handle_ns_line("EOF", &prompted);
+                    continue;
+                }
+                handle_ns_line(line, &prompted);
             }
-            else if (strncmp(buffer, "EOF", 3) == 0)
-            {
-                printf("End of list.\n");
-                receiving_list = 0;
-            }
-            else if (strncmp("IP", buffer, 2) == 0 || strncmp("File not found in any storage server", buffer, 36) == 0 || strncmp("Unknown command", buffer, 15) == 0)
-            {
-                pthread_mutex_lock(&latest_ip_mutex);
-                strncpy(latest_IP_and_things_recieved_from_the_ns, buffer, BUFFER_SIZE - 1);
-                latest_IP_and_things_recieved_from_the_ns[BUFFER_SIZE - 1] = '\0';
-                pthread_mutex_unlock(&latest_ip_mutex);
-                continue;
-            }
-            else
-            {
-                printf("\n%s\n", buffer);
-            }
-            if (flag == 0)
-            {
-                printf("Enter a command: ");
-            }
-            flag = 1;
             fflush(stdout);
         }
         else if (bytes_read == 0)
@@ -206,10 +273,12 @@ void *listen_to_ns(void *arg)
         {
             perror("Error reading from Naming Server");
             running = false;
-            pthread_mutex_unlock(&response_mutex);
             break;
         }
     }
+    pthread_mutex_lock(&latest_ip_mutex);
+    pthread_cond_broadcast(&ns_reply_cond); // wake a waiting main thread: the connection is gone
+    pthread_mutex_unlock(&latest_ip_mutex);
     return NULL;
 }
 
@@ -217,6 +286,8 @@ pthread_t listener_thread;
 
 void send_request_to_ns(const char *naming_server_ip, int ns_port, const char *command, const char *file_path)
 {
+    (void)command; // the command and path are read interactively below
+    (void)file_path;
     struct sockaddr_in ns_addr;
     char buffer[BUFFER_SIZE] = {0};
     if ((ns_sock = socket(AF_INET, SOCK_STREAM, 0)) < 0)
@@ -296,24 +367,39 @@ void send_request_to_ns(const char *naming_server_ip, int ns_port, const char *c
             strncat(file_path, file_name, BUFFER_SIZE - strlen(file_path) - 1);
         }
         snprintf(buffer, sizeof(buffer), "%s %s", command, file_path);
+        pthread_mutex_lock(&latest_ip_mutex);
+        unsigned long location_seen = ns_location_replies;
+        unsigned long other_seen = ns_other_replies;
+        unsigned long lists_seen = ns_list_ends;
+        latest_IP_and_things_recieved_from_the_ns[0] = '\0';
+        pthread_mutex_unlock(&latest_ip_mutex);
         send(ns_sock, buffer, strlen(buffer), 0);
         printf("Request sent to Naming Server: %s\n", buffer);
-        sleep(0.7);
         if (strstr(buffer, "Unknown command") != 0)
         {
             printf("Unknown command: %s\n", command);
             continue;
         }
-        if (strcmp(command, "LIST") == 0 || strcmp(command, "CREATE_DIC") == 0 || strcmp(command, "CREATE_F") == 0 || strcmp(command, "DELETE") == 0 || strcmp(command, "COPY") == 0)
+        if (strcmp(command, "LIST") == 0)
         {
+            if (!wait_for_reply(&ns_list_ends, lists_seen, 15))
+                printf("No complete listing from the Naming Server.\n");
+            continue;
+        }
+        if (strcmp(command, "CREATE_DIC") == 0 || strcmp(command, "CREATE_F") == 0 || strcmp(command, "DELETE") == 0 || strcmp(command, "COPY") == 0)
+        {
+            wait_for_reply(&ns_other_replies, other_seen, 3); // acknowledgement, if the server sends one
             continue;
         }
         if (strstr(buffer, "File not found in any storage server") != 0)
         {
             continue;
         }
-        int bytes_read = 0;
-        sleep(1);
+        if (!wait_for_reply(&ns_location_replies, location_seen, 30))
+        {
+            printf("No reply from the Naming Server.\n");
+            continue;
+        }
         char local_latest_ip[BUFFER_SIZE];
         pthread_mutex_lock(&latest_ip_mutex);
         strncpy(local_latest_ip, latest_IP_and_things_recieved_from_the_ns, BUFFER_SIZE - 1);
@@ -326,7 +412,6 @@ void send_request_to_ns(const char *naming_server_ip, int ns_port, const char *c
             continue;
         }
         printf("Naming Server sent the details of the storage server:\n%s\n", local_latest_ip);
-        bytes_read = 1;
         if (byts_read > 0)
         {
             buffer[byts_read] = '\0';
@@ -495,9 +580,7 @@ void connect_and_write_to_ss(const char *ss_ip, int ss_port, const char *file_pa
     {
         send(ss_sock, data, strlen(data), 0);
     }
-    sleep(0.4);
-    snprintf(data, sizeof(data), "EOF");
-    send(ss_sock, data, strlen(data), 0);
+    send(ss_sock, "EOF", 3, 0); // (this used to snprintf into the caller's const buffer)
     int bytes_read = read(ss_sock, buffer, BUFFER_SIZE - 1);
     if (bytes_read > 0)
     {
@@ -544,6 +627,9 @@ void connect_and_get_file_info(const char *ss_ip, int ss_port, const char *file_
 
 int main(int argc, char *argv[])
 {
+    // A peer that disconnects mid-send must not kill the whole server: handle EPIPE instead.
+    signal(SIGPIPE, SIG_IGN);
+
     char naming_server_ip[BUFFER_SIZE];
     int ns_port;
     if (argc < 3)

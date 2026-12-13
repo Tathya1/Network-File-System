@@ -1,3 +1,4 @@
+#include <signal.h>
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -1496,8 +1497,6 @@ void *async_write_handler(void *arg)
     printf("Async write handler started\n");
     printf("Path Given is %s\n", ((AsyncWriteTask *)arg)->file_path);
 
-    char temp[BUFFER_SIZE];
-
     AsyncWriteTask *task = (AsyncWriteTask *)arg;
     printf("Async write handler started for file: %s\n", task->file_path);
 
@@ -1632,6 +1631,9 @@ void send_file_info(const char *file_path, int client_sock)
 
 int main(int argc, char *argv[])
 {
+    // A peer that disconnects mid-send must not kill the whole server: handle EPIPE instead.
+    signal(SIGPIPE, SIG_IGN);
+
 
     if (argc < 5)
     {
