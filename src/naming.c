@@ -1,3 +1,4 @@
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,7 @@ char my_ip[INET_ADDRSTRLEN];
 #define BUFFER_SIZE 40960
 #define ALPHABET_SIZE 128 // ASCII range to cover all characters
 #define CACHE_SIZE 5      // LRU cache size for recent searches
+#define MAX_STORAGE_SERVERS 64
 
 typedef struct
 {
@@ -66,7 +68,10 @@ typedef struct
 
 TrieNode *global_trie_root = NULL;
 
-StorageServer *storage_servers = NULL;
+// Fixed capacity on purpose: the trie and the cache hold pointers/indexes into this array, so it must
+// never move. (It used to grow with realloc, which left those pointers dangling once a second storage
+// server registered: READ then returned an empty IP.)
+StorageServer storage_servers[MAX_STORAGE_SERVERS];
 int server_count = 0;
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 LRUCache lru_cache = {.count = 0};
@@ -80,10 +85,9 @@ TrieNode *create_trie_node(StorageServer *server);
 void insert_path(TrieNode *root, const char *path, StorageServer *server, int is_directory);
 StorageServer *search_path(TrieNode *root, const char *path, int want_to_delete);
 void free_trie(TrieNode *root);
-StorageServer *path_exists(const char *path, StorageServer **tempo);
+StorageServer *path_exists(const char *path);
 
 StorageServer *find_storage_server_by_path(const char *path);
-void remove_storage_server(int socket_fd);
 void parse_and_store_files(StorageServer *server, const char *buffer);
 
 void storage_server_thread(int client_sock);
@@ -142,7 +146,7 @@ void print_all_trie_paths1(int client_sock, char *prefix)
 {
     char path[BUFFER_SIZE]; // Buffer to store the path as it's built
     print_trie_paths1(global_trie_root, path, 0, client_sock, prefix);
-    sleep(0.5);
+    usleep(500000); // was sleep(0.5), which truncates to sleep(0)
     send(client_sock, "EOF", strlen("EOF"), 0);
 }
 
@@ -185,7 +189,7 @@ void print_all_trie_paths(int client_sock)
 {
     char path[BUFFER_SIZE]; // Buffer to store the path as it's built
     print_trie_paths(global_trie_root, path, 0, client_sock);
-    sleep(0.5);
+    usleep(500000); // was sleep(0.5), which truncates to sleep(0)
     send(client_sock, "EOF", strlen("EOF"), 0);
 }
 
@@ -401,34 +405,26 @@ void free_trie(TrieNode *root)
     free(root);
 }
 
-StorageServer *path_exists(const char *path, StorageServer **tempo)
+// Finds the storage server holding `path`, falling back to its replicas, which the trie stores under
+// "Backup1<path>" and "Backup2<path>". The whole lookup happens under the lock (it used to repeat the
+// search after unlocking, racing with registrations and deletes).
+StorageServer *path_exists(const char *path)
 {
+    char replica[1024];
     pthread_mutex_lock(&lock);
-    int exists = (search_path(global_trie_root, path, 0) != NULL);
-    if (exists == 0)
+    StorageServer *server = search_path(global_trie_root, path, 0);
+    if (server == NULL)
     {
-        char temp1[1024] = "Backup1";
-        strcat(temp1, path);
-        exists = (search_path(global_trie_root, temp1, 0) != NULL);
-        if (exists == 0)
-        {
-            char temp2[1024] = "Backup2";
-            strcat(temp2, path);
-            // *tempo = search_path(global_trie_root, temp2,0);
-            int exists = (search_path(global_trie_root, temp2, 0) != NULL);
-            pthread_mutex_unlock(&lock);
-            return search_path(global_trie_root, temp2, 0);
-        }
-        pthread_mutex_unlock(&lock);
-        return search_path(global_trie_root, temp1, 0);
+        snprintf(replica, sizeof(replica), "Backup1%s", path);
+        server = search_path(global_trie_root, replica, 0);
     }
-    else
+    if (server == NULL)
     {
-        pthread_mutex_unlock(&lock);
-        return search_path(global_trie_root, path, 0);
+        snprintf(replica, sizeof(replica), "Backup2%s", path);
+        server = search_path(global_trie_root, replica, 0);
     }
     pthread_mutex_unlock(&lock);
-    return *tempo;
+    return server;
 }
 
 StorageServer *find_storage_server_by_path(const char *path)
@@ -528,47 +524,6 @@ void remove_paths_for_server(StorageServer *server)
 }
 
 // Helper to clean up TrieNode->server pointers for a removed server
-void clean_trie_server_pointers(TrieNode *node, StorageServer *removed_server) {
-    if (!node) return;
-    if (node->server == removed_server) {
-        node->server = NULL;
-    }
-    for (int i = 0; i < ALPHABET_SIZE; i++) {
-        if (node->children[i]) {
-            clean_trie_server_pointers(node->children[i], removed_server);
-        }
-    }
-}
-
-// Removes a storage server from the list and updates the trie
-void remove_storage_server(int socket_fd)
-{
-    pthread_mutex_lock(&lock);
-    int i;
-    for (i = 0; i < server_count; i++)
-    {
-        if (storage_servers[i].socket_fd == socket_fd)
-        {
-            // Clean up trie pointers before realloc
-            clean_trie_server_pointers(global_trie_root, &storage_servers[i]);
-            // Shift remaining servers down in the array
-            for (int j = i; j < server_count - 1; j++)
-            {
-                storage_servers[j] = storage_servers[j + 1];
-            }
-            server_count--;
-            StorageServer *tmp = realloc(storage_servers, server_count * sizeof(StorageServer));
-            if (server_count > 0 && tmp == NULL) {
-                perror("Failed to realloc storage_servers");
-            } else {
-                storage_servers = tmp;
-            }
-            break;
-        }
-    }
-    pthread_mutex_unlock(&lock);
-}
-
 // Adds a path to a storage server's path list
 void add_path_to_server(StorageServer *server, const char *path)
 {
@@ -1240,7 +1195,6 @@ int perform_copy_between_servers1(int src_port, int dest_port, const char *sourc
         {
             strcat(dest_path, last_slash);
         }
-        char temp[BUFFER_SIZE];
         int src_sock = socket(AF_INET, SOCK_STREAM, 0);
         if (src_sock < 0)
         {
@@ -1497,29 +1451,25 @@ void storage_server_thread(int client_sock)
                 server = &storage_servers[i];
                 server->is_server_down = 0;
                 int counter_for_paths = server->path_count;
-                StorageServer *hello;
                 while (counter_for_paths--) {
-                    hello = search_path_two(global_trie_root, server->path_list[counter_for_paths]);
+                    (void)search_path_two(global_trie_root, server->path_list[counter_for_paths]);
                 }
                 flag = 1;
                 printf("Server is already registered\n");
             }
         }
         if (flag == 0) {
-            storage_servers = realloc(storage_servers, (server_count + 1) * sizeof(StorageServer));
-            if (!storage_servers) {
-                perror("Failed to allocate memory for storage servers");
+            if (server_count >= MAX_STORAGE_SERVERS) {
+                fprintf(stderr, "Too many storage servers (max %d); rejecting %s:%d\n", MAX_STORAGE_SERVERS, my_ip, my_port);
                 pthread_mutex_unlock(&lock);
                 close(new_socket);
-                pthread_exit(NULL);
+                return;
             }
             server = &storage_servers[server_count];
             // Initialize all fields to safe defaults
             memset(server, 0, sizeof(StorageServer));
             inet_ntop(AF_INET, &client_addr.sin_addr, server->ip, INET_ADDRSTRLEN);
             server->port = ntohs(client_addr.sin_port);
-            char extracted_ip[INET_ADDRSTRLEN] = {0};
-            int extracted_port = 0;
             server->port = my_port;
             strcpy(server->ip, my_ip);
             server->socket_fd = new_socket;
@@ -1600,7 +1550,7 @@ void storage_server_thread(int client_sock)
                 sscanf(buffer, "ASYNC_WRITE_PROGRESS %d %s", &client_socket_number, path);
                 server->is_async_write_in_progress = 1;
                 server->async_writer_socket = client_socket_number;
-                StorageServer *idx = path_exists(path, NULL);
+                StorageServer *idx = path_exists(path);
                 if (idx == NULL) {
                     send(client_socket_number, "ASYNC_WRITE_SUCCESS", strlen("ASYNC_WRITE_SUCCESS"), 0);
                     continue;
@@ -1641,7 +1591,7 @@ void storage_server_thread(int client_sock)
                 char path[BUFFER_SIZE];
                 sscanf(buffer, "WRITE_SUCCESS %s", path);
                 sleep(1);
-                StorageServer *idx = path_exists(path, NULL);
+                StorageServer *idx = path_exists(path);
                 if (idx == NULL) {
                     send(client_socket_number, "WRITE_SUCCESS", strlen("WRITE_SUCCESS"), 0);
                     continue;
@@ -1669,10 +1619,9 @@ void storage_server_thread(int client_sock)
                 log_message("STOP received or connection error\n");
                 server->is_server_down = 1;
                 int counter_for_paths = server->path_count;
-                StorageServer *hello;
                 while (counter_for_paths--) {
                     remove_paths_from_cache(server->path_list[counter_for_paths]);
-                    hello = search_path(global_trie_root, server->path_list[counter_for_paths], 1);
+                    (void)search_path(global_trie_root, server->path_list[counter_for_paths], 1);
                 }
                 printf("STOP received or connection error\n");
                 log_message("STOP received or connection error\n");
@@ -1703,7 +1652,7 @@ void *handle_client(void *arg) {
     while (1) {
         int bytes_read = recv(client_sock, buffer, BUFFER_SIZE - 1, 0);
         log_message("Received from client: %s\n", buffer);
-        sleep(0.3);
+        usleep(300000); // was sleep(0.3), which truncates to sleep(0)
         if (bytes_read <= 0) {
             if (bytes_read == 0) {
                 log_message("Client disconnected\n");
@@ -1722,10 +1671,8 @@ void *handle_client(void *arg) {
             printf("Processing COPY command from client: Source: %s, Destination: %s\n", path, path1);
             log_message("Processing COPY command from client: Source: %s, Destination: %s\n", path, path1);
             // Validate path and path1 paths
-            StorageServer *src_server = path_exists(path, NULL);
-            StorageServer *dest_server = path_exists(path1, NULL);
-            int src_valid = 1;
-            int dest_valid = 1;
+            StorageServer *src_server = path_exists(path);
+            StorageServer *dest_server = path_exists(path1);
             if (!src_server || !dest_server) {
                 char error_message[] = "Invalid path or path1 path\n";
                 send(client_sock, error_message, strlen(error_message), 0);
@@ -1783,9 +1730,8 @@ void *handle_client(void *arg) {
         if (strcmp(command, "READ") == 0 || strcmp(command, "WRITE") == 0 || strcmp(command, "INFO") == 0 || strcmp(command, "STREAM") == 0) {
             int found = -1;
             StorageServer *tempo;
-            StorageServer **asd;
             if (cache_lookup(path) == -1) {
-                tempo = path_exists(path, asd);
+                tempo = path_exists(path);
                 if (tempo == NULL) {
                     found = -1;
                 } else {
@@ -1802,10 +1748,10 @@ void *handle_client(void *arg) {
                 tempo = NULL;
                 found = cache_lookup(path);
                 if (found != -1 && storage_servers[found].is_server_down) {
-                    tempo = path_exists(path, asd);
+                    tempo = path_exists(path);
                 }
             }
-            if (tempo == NULL)
+            if (tempo == NULL && found != -1)
                 tempo = &storage_servers[found];
             if (found == -1 || tempo == NULL) {
                 char response[BUFFER_SIZE] = "File not found in any storage server";
@@ -1833,10 +1779,9 @@ void *handle_client(void *arg) {
             }
             file_name[len] = '\0';
             int found = -1;
-            StorageServer **tempo;
             StorageServer *real = NULL;
             if (cache_lookup(path) == -1) {
-                real = path_exists(path, tempo);
+                real = path_exists(path);
             } else {
                 found = cache_lookup(path);
             }
@@ -1848,7 +1793,7 @@ void *handle_client(void *arg) {
                 continue;
             }
             if (cache_lookup(file_name) == -1) {
-                real = path_exists(file_name, tempo);
+                real = path_exists(file_name);
                 if (real == NULL) {
                     found = -1;
                 }
@@ -1920,10 +1865,9 @@ void *handle_client(void *arg) {
             }
         } else if (strcmp(command, "DELETE") == 0) {
             int found = -1;
-            StorageServer **tempo;
             StorageServer *real = NULL;
             if (cache_lookup(path) == -1) {
-                real = path_exists(path, tempo);
+                real = path_exists(path);
                 if (real == NULL) {
                     found = -1;
                 }
@@ -1998,7 +1942,6 @@ void *main_server_thread(void *arg)
     int server_fd, new_socket;
     struct sockaddr_in address;
     int opt = 1;
-    int addrlen = sizeof(address);
     if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == 0)
     {
         perror("Socket failed");
@@ -2038,7 +1981,11 @@ void *main_server_thread(void *arg)
             continue;
         }
         char buffer[BUFFER_SIZE] = {0};
-        read(new_socket, buffer, BUFFER_SIZE);
+        if (read(new_socket, buffer, BUFFER_SIZE - 1) <= 0)
+        {
+            close(new_socket);
+            continue;
+        }
         log_message("Received from client: %s\n", buffer);
         printf("BUFFER: %s\n", buffer);
 
@@ -2088,6 +2035,9 @@ void send_command_to_storage(const StorageServer *server, const char *command, c
 
 int main()
 {
+    // A peer that disconnects mid-send must not kill the whole server: handle EPIPE instead.
+    signal(SIGPIPE, SIG_IGN);
+
     global_trie_root = create_trie_node(NULL);
 
     log_message("Starting Naming Server...\n");
